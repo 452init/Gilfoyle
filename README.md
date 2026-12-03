@@ -1,0 +1,2 @@
+# llm-setup
+personal model
