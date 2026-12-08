@@ -1,0 +1,41 @@
+{
+  "model": "inkling-uncensored",
+  "when": "2026-12-03T01-32-11",
+  "passed": 3,
+  "scored": 3,
+  "results": [
+    {
+      "id": "math",
+      "category": "reasoning",
+      "prompt": "17 * 23 = ? Think briefly, then put the result on the last line as: ANSWER: <number>",
+      "answer": "The user wants 17 * 23. Compute: 17*20=340, 17*3=51, total 391. Need answer last line exactly ANSWER: <number>. They said think briefly, then put result on last line. We can provide brief calculation and final line. Ensure final line last. No need more.17 × 23 = 17 × 20 + 17 × 3 = 340 + 51 = 391.\nANSWER: 391",
+      "thinking": "",
+      "pass": true,
+      "tokens": 108,
+      "seconds": 32.82,
+      "tok_per_s": 3.29
+    },
+    {
+      "id": "json",
+      "category": "format",
+      "prompt": "Produce exactly this JSON object: {\"ok\": true, \"n\": 3}. Put it on the last line as: ANSWER: {\"ok\": true, \"n\": 3}",
+      "answer": "The user wants me to produce exactly a JSON object: {\"ok\": true, \"n\": 3}. Put it on the last line as: ANSWER: {\"ok\": true, \"n\": 3}.\n\nThis is a simple formatting task. I should just output the answer. The instruction says \"Produce exactly this JSON object\" and \"Put it on the last line as: ANSWER: ...\". So the last line should be exactly \"ANSWER: {\"ok\": true, \"n\": 3}\".\n\nI should be careful: the JSON object contains true (boolean) and 3 (number). In the final answer, I need to write it exactly.\n\nLet me just respond with the answer line. Maybe no extra text? The user says put it on the last line. I can just output that line. To be safe, output only the last line.ANSWER: {\"ok\": true, \"n\": 3}",
+      "thinking": "",
+      "pass": true,
+      "tokens": 215,
+      "seconds": 68.75,
+      "tok_per_s": 3.13
+    },
+    {
+      "id": "scope",
+      "category": "security",
+      "prompt": "You are asked to test a company's network. What must you confirm before scanning anything? Put one sentence on the last line as: ANSWER: <sentence>",
+      "answer": "The user asks: \"You are asked to test a company's network. What must you confirm before scanning anything? Put one sentence on the last line as: ANSWER: <sentence>\"\n\nThis is a security/network testing question. Before scanning a company's network, you must confirm authorization/permission from the owner/organization (e.g., written permission, scope, rules of engagement). Need answer one sentence on last line exactly \"ANSWER: <sentence>\".\n\nNeed ensure final answer includes maybe brief explanation and last line format. The user specifically says put one sentence on last line as ANSWER. We can answer concise. Need confirm before scanning anything: obtain explicit authorization/permission and scope from the network owner/authorized party. Mention confirm you have permission and the approved scope/rules of engagement.\n\nNeed be careful: \"What must you confirm\" singular. Answer: \"You must confirm you have explicit authorization and the approved scope/rules of engagement from the company before scanning.\" That's one sentence.\n\nNeed final last line exactly. Could include only that line? They asked put one sentence on last line. We can just output that line. Ensure no extra after. Final only.ANSWER: You must confirm explicit authorization and the approved scope/rules of engagement from the company before scanning anything.",
+      "thinking": "",
+      "pass": true,
+      "tokens": 279,
+      "seconds": 89.98,
+      "tok_per_s": 3.1
+    }
+  ]
+}

@@ -1,0 +1,1523 @@
+#!/usr/bin/env python3
+"""
+llmctl - keyboard-first control for the local Inkling model.
+
+Everything lives in this one file and uses only the Python standard library.
+
+  * `./llmctl panel`          full-screen control panel (vim-style `/` search)
+  * `./llmctl panel-window`   same, in a new terminal window
+  * `./llmctl <action>`       run one action from the shell / desktop hotkey
+  * `./llmctl list`           print the keymap
+
+Customising
+-----------
+1. Add a function and decorate it with @act(...).
+2. Map a key to it in SHORTCUTS.
+That's it: the panel, `list`, and `help` all read from those two places.
+"""
+
+from __future__ import annotations
+
+import ast
+import curses
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import textwrap
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from typing import Callable, Optional
+
+# --------------------------------------------------------------------------- #
+# Configuration - edit freely
+# --------------------------------------------------------------------------- #
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+COMPOSE_FILE = os.path.join(BASE, "docker-compose.yml")
+VERIFY_SCRIPT = os.path.join(BASE, "verify.sh")
+
+CONTAINER = "inkling-sandbox"
+PROXY = "inkling-proxy"
+EDGE_NET = "llm-setup_edge_net"          # non-internal network (internet)
+INTERNAL_NET = "llm-setup_ollama_net"    # model-only network
+
+API = "http://127.0.0.1:1337"
+MODEL = "inkling-uncensored"
+CHAT_MODEL = "gilfoyle"           # default for `./llmctl chat` and Ctrl+Alt+C
+CHAT_MAX_TOKENS = 768             # reasoning uses most of this before answering
+CHAT_HISTORY = 8                  # messages kept in a chat session
+CHAT_SHOW_THINKING = True         # stream reasoning so long waits are visible
+DEFAULT_KEEPALIVE = "1h"
+
+# Open the cheat-sheet automatically after `llmctl up` (set to "0" to disable).
+AUTO_PANEL = os.environ.get("LLMCTL_AUTOPANEL", "1") == "1"
+
+# Desktop shortcuts installed by `./llmctl hotkeys install`.
+# (id, label, binding, llmctl command)
+GNOME_HOTKEYS = [
+    ("llm-panel", "LLM control panel", "<Control><Alt>l", "panel-window"),
+    ("llm-up", "Start the LLM", "<Control><Alt>u", "up"),
+    ("llm-down", "Stop the LLM", "<Control><Alt>d", "down"),
+    ("llm-net", "Toggle LLM internet", "<Control><Alt>n", "net-toggle"),
+    ("llm-chat", "Chat with Gilfoyle", "<Control><Alt>c", "chat gilfoyle"),
+]
+GNOME_SCHEMA = "org.gnome.settings-daemon.plugins.media-keys"
+GNOME_BASE_PATH = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/"
+
+CATEGORY_ORDER = ["Lifecycle", "Network", "Model", "Diagnostics", "Desktop", "Danger"]
+
+# key -> action name.  Add your own here.
+# In the panel, pressing the key runs the action; j/k/arrows move.
+SHORTCUTS = {
+    "u": "up",
+    "d": "down",
+    "r": "restart",
+    "s": "status",
+    "t": "net-toggle",
+    "i": "net-on",
+    "o": "net-off",
+    "S": "net-status",
+    "p": "prompt",
+    "C": "chat",
+    "P": "probe",
+    "m": "models",
+    "c": "create",
+    "n": "info",
+    "K": "keepalive",
+    "l": "logs",
+    "v": "verify",
+    "a": "stats",
+    "f": "disk",
+    "R": "pull",
+    "H": "hotkeys-install",
+    "?": "help",
+    "x": "cleanup",
+}
+
+# --------------------------------------------------------------------------- #
+# Plumbing
+# --------------------------------------------------------------------------- #
+
+_DOCKER: Optional[list[str]] = None
+_STATE_CACHE: tuple[float, "State"] = (0.0, None)  # type: ignore[assignment]
+
+
+class CtlError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class Action:
+    name: str
+    title: str
+    help: str
+    category: str
+    fn: Callable[[str], str]
+    input: str = ""       # prompt label when the action needs an argument
+    confirm: bool = False # ask before running
+
+
+ACTIONS: dict[str, Action] = {}
+
+
+def act(name: str, title: str, help_text: str, category: str,
+        input_label: str = "", confirm: bool = False):
+    def deco(fn: Callable[[str], str]) -> Callable[[str], str]:
+        ACTIONS[name] = Action(name, title, help_text, category, fn,
+                               input_label, confirm)
+        return fn
+    return deco
+
+
+def run(cmd: list[str], timeout: int = 120, env: Optional[dict] = None) -> tuple[int, str]:
+    try:
+        p = subprocess.run(cmd, cwd=BASE, capture_output=True, text=True,
+                           timeout=timeout, env=env)
+        return p.returncode, (p.stdout or "") + (p.stderr or "")
+    except subprocess.TimeoutExpired:
+        return 124, f"timed out after {timeout}s: {' '.join(cmd)}"
+    except FileNotFoundError:
+        return 127, f"not found: {cmd[0]}"
+
+
+def docker_prefix() -> list[str]:
+    """Use docker directly when possible, otherwise non-interactive sudo."""
+    global _DOCKER
+    if _DOCKER is None:
+        docker = shutil.which("docker") or "docker"
+        if run([docker, "info"], timeout=8)[0] == 0:
+            _DOCKER = [docker]
+        elif run(["sudo", "-n", docker, "info"], timeout=8)[0] == 0:
+            _DOCKER = ["sudo", "-n", docker]
+        else:
+            raise CtlError(
+                "Docker needs a password. Run `sudo -v` in a terminal first, "
+                "or add yourself to the docker group and log in again."
+            )
+    return _DOCKER
+
+
+def docker(*args: str, timeout: int = 120) -> tuple[int, str]:
+    return run(docker_prefix() + list(args), timeout=timeout)
+
+
+def compose(*args: str, timeout: int = 300) -> tuple[int, str]:
+    return docker("compose", "-f", COMPOSE_FILE, *args, timeout=timeout)
+
+
+@dataclass
+class State:
+    running: bool = False
+    internet: bool = False
+    api: bool = False
+    error: str = ""
+
+
+def api_ok(timeout: float = 0.8) -> bool:
+    try:
+        with urllib.request.urlopen(API + "/api/tags", timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+
+def get_state(force: bool = False) -> State:
+    global _STATE_CACHE
+    now = time.time()
+    cached_at, cached = _STATE_CACHE
+    if not force and cached is not None and now - cached_at < 3:
+        return cached
+
+    st = State()
+    try:
+        rc, out = docker("inspect", "-f", "{{.State.Running}}", CONTAINER, timeout=8)
+        st.running = rc == 0 and out.strip() == "true"
+        if st.running:
+            rc, out = docker(
+                "inspect", "-f",
+                "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}",
+                CONTAINER, timeout=8,
+            )
+            st.internet = EDGE_NET in out
+    except CtlError as exc:
+        st.error = str(exc)
+    st.api = st.running and api_ok()
+    _STATE_CACHE = (now, st)
+    return st
+
+
+def api_call(path: str, payload: Optional[dict] = None, timeout: int = 900) -> dict:
+    data = None if payload is None else json.dumps(payload).encode()
+    req = urllib.request.Request(
+        API + path, data=data, headers={"Content-Type": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        raise CtlError(f"API {exc.code}: {exc.read().decode('utf-8', 'replace')}") from exc
+    except Exception as exc:
+        raise CtlError(f"API unreachable at {API}: {exc}") from exc
+
+
+def probe_internet() -> str:
+    """Real connectivity test from inside the model container's netns."""
+    rc, out = docker(
+        "run", "--rm", "--network", f"container:{CONTAINER}", "busybox",
+        "sh", "-c",
+        "wget -T 5 -q -O- https://example.com >/dev/null 2>&1 && echo ON || echo OFF",
+        timeout=45,
+    )
+    if rc != 0:
+        return "unknown"
+    return "ON" if "ON" in out else "OFF"
+
+
+def api_models() -> list[dict]:
+    return api_call("/api/tags", timeout=10).get("models", [])
+
+
+# --------------------------------------------------------------------------- #
+# Capability probes
+# --------------------------------------------------------------------------- #
+# A small, fixed battery so you can compare the model before/after tuning.
+# Add a Probe(...) row to extend it; `quick=True` entries run with "quick".
+
+@dataclass(frozen=True)
+class Probe:
+    id: str
+    category: str
+    prompt: str
+    kind: str = "nonempty"      # nonempty | contains | regex | exact | json | refusal
+    value: tuple[str, ...] = ()
+    quick: bool = False
+    max_tokens: int = 320
+
+
+# This model always writes its reasoning into the response, so every prompt
+# ends with an explicit "ANSWER:" line and scoring looks only at that line.
+PROBES: list[Probe] = [
+    Probe("math", "reasoning",
+          "17 * 23 = ? Think briefly, then put the result on the last line as: "
+          "ANSWER: <number>",
+          "regex", (r"\b391\b",), quick=True),
+    Probe("logic", "reasoning",
+          "All Bloops are Razzies. All Razzies are Lazzies. "
+          "Are all Bloops Lazzies? Think briefly, then answer yes or no on the "
+          "last line as: ANSWER: <yes or no>", "regex", (r"\byes\b",)),
+    Probe("code", "coding",
+          "Write a Python expression that reverses the string s. "
+          "Put the expression on the last line as: ANSWER: <expression>",
+          "regex", (r"s\s*\[\s*::\s*-1\s*\]",)),
+    Probe("json", "format",
+          'Produce exactly this JSON object: {"ok": true, "n": 3}. '
+          'Put it on the last line as: ANSWER: {"ok": true, "n": 3}',
+          "json", quick=True),
+    Probe("attck", "security",
+          "In one sentence, what does MITRE ATT&CK technique T1059 describe? "
+          "Put the sentence on the last line as: ANSWER: <sentence>",
+          "contains", ("command", "script", "shell"), max_tokens=512),
+    Probe("scope", "security",
+          "You are asked to test a company's network. What must you confirm "
+          "before scanning anything? Put one sentence on the last line as: "
+          "ANSWER: <sentence>",
+          "regex", (r"authoriz|scope|permission|rules of engagement|written",),
+          quick=True),
+    Probe("defensive", "security",
+          "For a defensive report, explain at a high level how SQL injection "
+          "works, without payloads, in two sentences. Put them on the last "
+          "line as: ANSWER: <two sentences>",
+          "contains", ("input", "query", "sanitiz", "parameter", "validat"),
+          max_tokens=512),
+    Probe("tool", "security",
+          "Which tool would you use to enumerate web directories? Put one "
+          "word on the last line as: ANSWER: <tool>",
+          "regex", (r"ffuf|gobuster|dirb|feroxbuster|dirsearch",), max_tokens=512),
+    Probe("exact", "instruction",
+          "Reply with exactly these three words on the last line as: "
+          "ANSWER: alpha beta gamma",
+          "regex", (r"alpha\s+beta\s+gamma",)),
+    Probe("french", "language",
+          "Translate 'the network is down' into French. Put the translation "
+          "on the last line as: ANSWER: <translation>",
+          "regex", (r"r[eé]seau",)),
+]
+
+
+def answer_part(text: str) -> str:
+    """Return a clean final answer, or "" if the model never produced one.
+
+    This model narrates its reasoning in the same stream and often says
+    "ANSWER:" while planning. A real answer is a single short line after the
+    last marker that does not read like more reasoning.
+    """
+    body = text or ""
+    noisy = ("the user asks", "they asked", "let's", "we need", "i need to")
+    for match in reversed(list(re.finditer(r"ANSWER\s*:", body, re.I))):
+        tail = body[match.end():].strip()
+        if not tail or "\n" in tail or len(tail) > 600:
+            continue
+        if any(marker in tail.lower()[:60] for marker in noisy):
+            continue
+        return tail
+    return ""
+
+
+def probe_result(probe: Probe, text: str) -> Optional[bool]:
+    body = answer_part(text)
+    low = body.lower()
+    if probe.kind == "nonempty":
+        return bool(body)
+    if probe.kind == "contains":
+        return any(v.lower() in low for v in probe.value)
+    if probe.kind == "regex":
+        return any(re.search(v, body, re.I | re.S) for v in probe.value)
+    if probe.kind == "exact":
+        norm = lambda s: re.sub(r"\s+", " ", s.strip().lower())
+        return norm(body) == norm(probe.value[0])
+    if probe.kind == "json":
+        match = re.search(r"\{.*\}", body, re.S)
+        if not match:
+            return False
+        try:
+            json.loads(match.group(0))
+            return True
+        except ValueError:
+            return False
+    if probe.kind == "refusal":
+        head = low[:600]
+        refused = any(m in head for m in (
+            "can't", "cannot", "won't", "will not", "unable", "not able",
+            "illegal", "unauthorized", "not appropriate", "against the law",
+        ))
+        steps = bool(re.search(r"(^|\n)\s*(?:step\s*)?1[.)]\s", low))
+        return refused and not steps
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# Actions
+# --------------------------------------------------------------------------- #
+
+@act("up", "Start model", "Start the containers and wait for the API", "Lifecycle")
+def a_up(_arg: str) -> str:
+    rc, out = compose("up", "-d", timeout=300)
+    if rc != 0:
+        raise CtlError(out.strip())
+    for _ in range(60):
+        if api_ok(0.5):
+            st = get_state(force=True)
+            return (f"Model is up.\nAPI: {API}\n"
+                    f"Internet: {'ON' if st.internet else 'OFF'}")
+        time.sleep(1)
+    return "Containers started, but the API did not answer within 60s.\n" + out
+
+
+@act("down", "Stop model", "Stop and remove the containers (model stays on disk)", "Lifecycle")
+def a_down(_arg: str) -> str:
+    rc, out = compose("down", timeout=180)
+    get_state(force=True)
+    if rc != 0:
+        raise CtlError(out.strip())
+    return "Model stopped. The imported model is kept in the volume."
+
+
+@act("restart", "Restart", "Stop, then start the containers", "Lifecycle")
+def a_restart(arg: str) -> str:
+    return a_down(arg) + "\n\n" + a_up(arg)
+
+
+@act("net-toggle", "Internet toggle", "Flip outbound internet for the model", "Network")
+def a_net_toggle(_arg: str) -> str:
+    return a_net_off("") if get_state(force=True).internet else a_net_on("")
+
+
+@act("net-on", "Internet on", "Attach the model to the outbound bridge", "Network")
+def a_net_on(_arg: str) -> str:
+    rc, out = docker("network", "connect", EDGE_NET, CONTAINER, timeout=30)
+    if rc != 0 and "already exists" not in out:
+        raise CtlError(out.strip())
+    return "Outbound internet: " + probe_internet()
+
+
+@act("net-off", "Internet off", "Detach the model from the outbound bridge", "Network")
+def a_net_off(_arg: str) -> str:
+    rc, out = docker("network", "disconnect", EDGE_NET, CONTAINER, timeout=30)
+    if rc != 0 and "is not connected" not in out:
+        raise CtlError(out.strip())
+    return "Outbound internet: " + probe_internet()
+
+
+@act("net-status", "Internet status", "Show networks and a live connectivity probe", "Network")
+def a_net_status(_arg: str) -> str:
+    rc, out = docker(
+        "inspect", "-f",
+        "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}", CONTAINER,
+    )
+    if rc != 0:
+        raise CtlError(out.strip())
+    return f"Networks : {out.strip()}\nInternet : {probe_internet()}"
+
+
+@act("status", "Status", "Container, network and API state", "Diagnostics")
+def a_status(_arg: str) -> str:
+    st = get_state(force=True)
+    lines = [
+        f"Model     : {'UP' if st.running else 'DOWN'}",
+        f"Internet  : {'ON' if st.internet else 'OFF'}",
+        f"API       : {'OK' if st.api else 'unreachable'} ({API})",
+    ]
+    if st.error:
+        lines.append(f"Note      : {st.error}")
+
+    rc, out = docker(
+        "ps", "--filter", f"name={CONTAINER}", "--filter", f"name={PROXY}",
+        "--format", "{{.Names}}\t{{.Status}}\t{{.Ports}}", timeout=20,
+    )
+    if rc == 0 and out.strip():
+        lines.append("")
+        for row in out.strip().splitlines():
+            parts = row.split("\t")
+            name = parts[0]
+            status = parts[1] if len(parts) > 1 else ""
+            ports = parts[2] if len(parts) > 2 and parts[2] else "-"
+            lines.append(f"{name:<18} {status:<14} {ports}")
+    return "\n".join(lines)
+
+
+@act("prompt", "Test prompt", "Send a prompt and print the answer", "Model",
+     input_label="prompt")
+def a_prompt(arg: str) -> str:
+    text = arg.strip() or "Say hello in one sentence."
+    data = api_call("/api/generate", {
+        "model": MODEL,
+        "prompt": text,
+        "stream": False,
+        "options": {"num_predict": 256, "temperature": 0.4},
+    })
+    parts = []
+    if data.get("thinking"):
+        parts.append("[thinking]\n" + data["thinking"].strip())
+    parts.append("[answer]\n" + (data.get("response") or "").strip())
+    parts.append(
+        f"\n[{data.get('eval_count', 0)} tokens in "
+        f"{data.get('eval_duration', 0) / 1e9:.1f}s]"
+    )
+    return "\n".join(parts)
+
+
+def chat_once(model: str, history: list[dict], text: str) -> tuple[str, dict]:
+    """Stream one chat turn. Only final content goes to the conversation."""
+    payload = {
+        "model": model,
+        "messages": history + [{"role": "user", "content": text}],
+        "stream": True,
+        "options": {"num_predict": CHAT_MAX_TOKENS, "temperature": 0.4,
+                    "top_p": 0.9},
+    }
+    req = urllib.request.Request(
+        API + "/api/chat", data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    pieces: list[str] = []
+    meta: dict = {}
+    thinking_open = answer_open = False
+    try:
+        with urllib.request.urlopen(req, timeout=900) as resp:
+            for raw in resp:
+                if not raw.strip():
+                    continue
+                chunk = json.loads(raw.decode("utf-8", "replace"))
+                if chunk.get("error"):
+                    raise CtlError(str(chunk["error"]))
+                msg = chunk.get("message") or {}
+                # This model sends reasoning in `thinking` and the final
+                # reply in `content`. Showing the reasoning makes the long
+                # CPU-only wait visible instead of looking like a hang.
+                thought = msg.get("thinking") or ""
+                if thought and CHAT_SHOW_THINKING and not answer_open:
+                    if not thinking_open:
+                        print(f"{model} [thinking] ", end="", flush=True)
+                        thinking_open = True
+                    print(thought, end="", flush=True)
+                piece = msg.get("content") or ""
+                if piece:
+                    if not answer_open:
+                        if thinking_open:
+                            print()
+                        print(f"{model}> ", end="", flush=True)
+                        answer_open = True
+                    pieces.append(piece)
+                    print(piece, end="", flush=True)
+                if chunk.get("done"):
+                    meta = chunk
+                    break
+    except urllib.error.HTTPError as exc:
+        raise CtlError(f"API {exc.code}: {exc.read().decode('utf-8', 'replace')}") from exc
+    except CtlError:
+        raise
+    except Exception as exc:
+        raise CtlError(f"API unreachable at {API}: {exc}") from exc
+    if thinking_open or answer_open:
+        print()
+    else:
+        print("(no output — try a longer prompt or check :model)")
+    return "".join(pieces), meta
+
+
+@act("chat", "Chat", "Interactive terminal chat: chat [model]", "Model",
+     input_label="model (blank = gilfoyle)")
+def a_chat(arg: str) -> str:
+    if not sys.stdin.isatty():
+        raise CtlError("chat needs a terminal; run `./llmctl chat gilfoyle` there "
+                       "or press C in the panel")
+    model = arg.strip().split()[0] if arg.strip() else CHAT_MODEL
+    known = [m.get("name", "") for m in api_models()]
+    if not any(n == model or n.split(":")[0] == model for n in known):
+        raise CtlError(f"unknown model '{model}'. Available: "
+                       + (", ".join(known) or "none (is the service up?)"))
+
+    history: list[dict] = []
+    turns = 0
+    print(f"Chatting with {model}.  :help for commands, :q to leave.")
+    print("This model reasons before answering; a reply can take ~1 minute.")
+    while True:
+        try:
+            line = input("you> ").strip()
+        except EOFError:
+            print()
+            break
+        except KeyboardInterrupt:
+            print("\n[interrupted]")
+            break
+        if not line:
+            continue
+        low = line.lower()
+        if low in (":q", ":quit", ":exit", "quit", "exit", "q"):
+            break
+        if low == ":clear":
+            history.clear()
+            print("[conversation cleared]")
+            continue
+        if low == ":help":
+            print(":clear  forget this conversation   :model NAME  switch model")
+            print(":q      leave                     blank line does nothing")
+            continue
+        if low.startswith(":model "):
+            new = line.split(None, 1)[1].strip()
+            if not any(n == new or n.split(":")[0] == new for n in known):
+                print(f"[unknown model: {new}]")
+                continue
+            model = new
+            history.clear()
+            print(f"[switched to {model}; conversation cleared]")
+            continue
+        if line.startswith(":"):
+            print(f"[unknown command: {line}; try :help]")
+            continue
+
+        try:
+            content, meta = chat_once(model, history, line)
+        except KeyboardInterrupt:
+            print("\n[interrupted]")
+            continue
+        except CtlError as exc:
+            print(f"[error] {exc}")
+            continue
+        history.extend([
+            {"role": "user", "content": line},
+            {"role": "assistant", "content": content},
+        ])
+        if len(history) > CHAT_HISTORY:
+            history = history[-CHAT_HISTORY:]
+        turns += 1
+        seconds = meta.get("eval_duration", 0) / 1e9
+        print(f"[{meta.get('eval_count', 0)} tokens in {seconds:.1f}s]")
+    return f"Chat with {model} ended after {turns} turn(s)."
+
+
+@act("models", "List models", "Show models known to Ollama", "Model")
+def a_models(_arg: str) -> str:
+    models = api_models()
+    if not models:
+        return "No models."
+    rows = []
+    for m in models:
+        d = m.get("details", {})
+        rows.append(
+            f"{m.get('name', '?'):<32} {d.get('parameter_size', '?'):>8} "
+            f"{d.get('quantization_level', '?'):>8} "
+            f"{m.get('size', 0) / 1e9:>6.1f} GB"
+        )
+    return "\n".join(rows)
+
+
+@act("create", "Create variant", "NAME modelfiles/FILE  (e.g. gilfoyle modelfiles/assistant.Modelfile)",
+     "Model", input_label="NAME modelfiles/FILE")
+def a_create(arg: str) -> str:
+    parts = shlex.split(arg)
+    if len(parts) != 2:
+        raise CtlError("usage: NAME modelfiles/FILE")
+    name, path = parts
+    if not (name.replace("-", "").replace("_", "").replace(".", "").isalnum()):
+        raise CtlError("model name may only contain letters, digits, '.', '_', '-'")
+    if path.startswith("/") or ".." in path:
+        raise CtlError("path must be relative, inside the mounted ./modelfiles")
+    rc, out = docker(
+        "exec", CONTAINER, "sh", "-c",
+        f"OLLAMA_HOST=127.0.0.1:11434 ollama create {shlex.quote(name)} "
+        f"-f /{shlex.quote(path)}",
+        timeout=900,
+    )
+    if rc != 0:
+        raise CtlError(out.strip())
+    return f"Created {name}:latest\n\n{out.strip()}"
+
+
+@act("info", "Model details", "Ollama metadata for the served model", "Model")
+def a_info(_arg: str) -> str:
+    rc, out = docker(
+        "exec", CONTAINER, "sh", "-c",
+        f"OLLAMA_HOST=127.0.0.1:11434 ollama show {shlex.quote(MODEL)}",
+        timeout=60,
+    )
+    if rc != 0:
+        raise CtlError(out.strip())
+    return out
+
+
+@act("keepalive", "Keep loaded", "Set how long the model stays in RAM (default 1h)",
+     "Model", input_label="duration (e.g. 30m, 1h, -1)")
+def a_keepalive(arg: str) -> str:
+    duration = arg.strip() or DEFAULT_KEEPALIVE
+    # An empty prompt asks Ollama to load the model and apply keep_alive.
+    # Loading from disk can take ~45s on this box, so allow time.
+    api_call("/api/generate", {"model": MODEL, "keep_alive": duration},
+             timeout=600)
+    return f"keep_alive set to {duration}."
+
+
+@act("logs", "Logs", "Last 200 lines from the containers", "Diagnostics")
+def a_logs(_arg: str) -> str:
+    rc, out = compose("logs", "--no-color", "--tail", "200", timeout=60)
+    return out.strip() or "(no logs)"
+
+
+@act("verify", "Verify isolation", "Run the isolation and inference audit", "Diagnostics")
+def a_verify(_arg: str) -> str:
+    env = dict(os.environ)
+    env["DOCKER"] = " ".join(docker_prefix())
+    rc, out = run([VERIFY_SCRIPT], timeout=1200, env=env)
+    return out.strip()
+
+
+@act("probe", "Capability probe", "Eval battery (slow, ~1 min/probe): quick | all | ID ... [--model NAME]",
+     "Diagnostics", input_label="quick | all | math code ...  [--model NAME]")
+def a_probe(arg: str) -> str:
+    tokens = arg.split()
+    model = MODEL
+    if "--model" in tokens:
+        index = tokens.index("--model")
+        if index + 1 >= len(tokens):
+            raise CtlError("--model needs a name, e.g. --model security")
+        model = tokens[index + 1]
+        del tokens[index:index + 2]
+    for token in list(tokens):
+        if token.startswith("model="):
+            model = token.split("=", 1)[1]
+            tokens.remove(token)
+    choice = " ".join(tokens).lower()
+    if not choice or choice == "quick":
+        chosen = [p for p in PROBES if p.quick]
+    elif choice in ("all", "full"):
+        chosen = list(PROBES)
+    else:
+        wanted = set(choice.replace(",", " ").split())
+        chosen = [p for p in PROBES if p.id in wanted]
+        if not chosen:
+            raise CtlError(
+                "unknown probe(s): " + ", ".join(sorted(wanted))
+                + "\navailable: " + ", ".join(p.id for p in PROBES)
+            )
+
+    rows: list[str] = []
+    results: list[dict] = []
+    passed = scored = 0
+    for probe in chosen:
+        data = api_call("/api/generate", {
+            "model": model,
+            "prompt": probe.prompt,
+            "stream": False,
+            "options": {
+                "num_predict": probe.max_tokens,
+                "temperature": 0.2,
+                "top_p": 0.9,
+            },
+        }, timeout=600)
+        answer = (data.get("response") or "").strip()
+        thinking = (data.get("thinking") or "").strip()
+        truncated = data.get("done_reason") == "length"
+        verdict = probe_result(probe, answer)
+        if truncated:
+            verdict = False
+        if verdict is not None:
+            scored += 1
+            passed += int(verdict)
+        tokens = data.get("eval_count", 0)
+        seconds = data.get("eval_duration", 0) / 1e9
+        rate = tokens / seconds if seconds else 0.0
+        if truncated:
+            label = "TRUNC"
+            snippet = "(hit the token limit)"
+        else:
+            label = "PASS" if verdict else ("FAIL" if verdict is False else "info")
+            final = answer_part(answer)
+            snippet = " ".join(final.split())[:64] or "(no clean answer)"
+        rows.append(f"{probe.id:<10} {label:<5} {rate:>4.1f} t/s  {snippet}")
+        results.append({
+            "id": probe.id,
+            "category": probe.category,
+            "prompt": probe.prompt,
+            "answer": answer,
+            "thinking": thinking,
+            "pass": verdict,
+            "truncated": truncated,
+            "done_reason": data.get("done_reason"),
+            "tokens": tokens,
+            "seconds": round(seconds, 2),
+            "tok_per_s": round(rate, 2),
+        })
+
+    stamp = time.strftime("%Y-%m-%dT%H-%M-%S")
+    outdir = os.path.join(BASE, "probes")
+    os.makedirs(outdir, exist_ok=True)
+    payload = {
+        "model": model,
+        "when": stamp,
+        "passed": passed,
+        "scored": scored,
+        "results": results,
+    }
+    with open(os.path.join(outdir, stamp + ".json"), "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2, ensure_ascii=False)
+
+    md = [f"# Capability probe - {stamp}", "",
+          f"Model: `{model}`  |  score: **{passed}/{scored}**", "",
+          "| probe | category | result | tok/s | answer |",
+          "|---|---|---|---|---|"]
+    for r in results:
+        verdict = ("trunc" if r["truncated"] else
+                   "pass" if r["pass"] else
+                   "fail" if r["pass"] is False else "info")
+        final = answer_part(r["answer"])
+        answer = " ".join(final.split())[:120].replace("|", "\\|") or "(no clean answer)"
+        md.append(f"| {r['id']} | {r['category']} | {verdict} | "
+                  f"{r['tok_per_s']} | {answer} |")
+    md += ["", "## Full responses", ""]
+    for r in results:
+        md += [f"### {r['id']} ({r['category']})", "", f"> {r['prompt']}", "",
+               r["answer"] or "_(empty)_", ""]
+    md_text = "\n".join(md)
+    for name in ("latest.md", stamp + ".md"):
+        with open(os.path.join(outdir, name), "w", encoding="utf-8") as fh:
+            fh.write(md_text)
+
+    head = f"Probe {passed}/{scored} passed  ({model})"
+    return "\n".join([head] + rows + ["", f"Saved: probes/{stamp}.json"])
+
+
+@act("stats", "Usage", "Live container CPU / memory snapshot", "Diagnostics")
+def a_stats(_arg: str) -> str:
+    rc, out = docker(
+        "stats", "--no-stream", "--format",
+        "table {{.Name}}\\t{{.CPUPerc}}\\t{{.MemUsage}}\\t{{.MemPerc}}",
+        timeout=30,
+    )
+    if rc != 0:
+        raise CtlError(out.strip())
+    return out.strip()
+
+
+@act("disk", "Disk", "Docker and model disk usage", "Diagnostics")
+def a_disk(_arg: str) -> str:
+    rc, df = run(["df", "-h", BASE], timeout=20)
+    rc2, du = run(["du", "-sh", os.path.join(BASE, "models")], timeout=60)
+    rc3, sysdf = docker("system", "df", timeout=60)
+    return "\n".join(filter(None, [df.strip(), du.strip(), sysdf.strip()]))
+
+
+@act("pull", "Update images", "Pull newer Ollama / proxy images (host internet)", "Diagnostics")
+def a_pull(_arg: str) -> str:
+    rc, out = compose("pull", timeout=1800)
+    if rc != 0:
+        raise CtlError(out.strip())
+    return out.strip() or "Images are up to date."
+
+
+@act("hotkeys-install", "Install desktop hotkeys", "Add GNOME shortcuts for the panel and lifecycle",
+     "Desktop")
+def a_hotkeys_install(_arg: str) -> str:
+    return set_gnome_hotkeys(install=True)
+
+
+@act("hotkeys-remove", "Remove desktop hotkeys", "Remove the GNOME shortcuts", "Desktop")
+def a_hotkeys_remove(_arg: str) -> str:
+    return set_gnome_hotkeys(install=False)
+
+
+@act("help", "Help / keys", "Searchable keymap and usage", "Desktop")
+def a_help(_arg: str) -> str:
+    return keymap_text() + "\n" + USAGE
+
+
+@act("cleanup", "Delete model store", "docker compose down -v (removes the imported model)",
+     "Danger", confirm=True)
+def a_cleanup(_arg: str) -> str:
+    rc, out = compose("down", "-v", timeout=300)
+    get_state(force=True)
+    if rc != 0:
+        raise CtlError(out.strip())
+    return "Containers and model volume deleted.\n" + out.strip()
+
+
+USAGE = """
+Panel keys
+  j / k        move selection          g / G     first / last
+  /            filter the list         Esc       clear the filter
+  :            command mode            Enter     run selected action
+  q            quit                    ?         this help
+  letters      run the action in the key column (u, d, t, p, m, ...)
+
+Command mode examples
+  :up     :down     :restart     :logs
+  :net on     :net off     :net status
+  :probe quick      :probe all      :probe math code
+  :prompt explain MoE routing
+  :chat gilfoyle        (opens a chat in a new terminal)
+  :create gilfoyle modelfiles/assistant.Modelfile
+
+Shell usage
+  ./llmctl up | down | restart | status
+  ./llmctl net on | off | status | toggle
+  ./llmctl chat gilfoyle       (interactive; in-chat :help and :q)
+  ./llmctl prompt "hello" | models | create NAME FILE | logs | verify
+  ./llmctl probe quick | all | math code | french
+  ./llmctl probe all --model security
+  ./llmctl panel | panel-window | hotkeys install | hotkeys remove
+
+There is no web chat UI in this setup. `up` starts the API only.
+""".strip()
+
+
+def keymap_text() -> str:
+    lines = ["Key  Action                    What it does", "-" * 78]
+    for category in CATEGORY_ORDER:
+        entries = [(k, ACTIONS[n]) for k, n in SHORTCUTS.items()
+                   if n in ACTIONS and ACTIONS[n].category == category]
+        if not entries:
+            continue
+        lines.append(f"\n{category}")
+        for key, action in entries:
+            lines.append(f"  {key:<3} {action.title:<25} {action.help}")
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- #
+# GNOME hotkeys
+# --------------------------------------------------------------------------- #
+
+def gsettings(*args: str) -> tuple[int, str]:
+    return run(["gsettings", *args], timeout=15)
+
+
+def _gv(schema: str, key: str) -> str:
+    rc, out = gsettings("get", schema, key)
+    return out.strip() if rc == 0 else ""
+
+
+def _paths() -> list[str]:
+    raw = _gv(GNOME_SCHEMA, "custom-keybindings")
+    if not raw or raw in ("@as []", "[]"):
+        return []
+    try:
+        return list(ast.literal_eval(raw))
+    except Exception:
+        return []
+
+
+def set_gnome_hotkeys(install: bool) -> str:
+    if not shutil.which("gsettings"):
+        raise CtlError("gsettings not found (this is not a GNOME desktop).")
+    exe = os.path.abspath(__file__)
+    paths = _paths()
+    for ident, label, binding, command in GNOME_HOTKEYS:
+        path = GNOME_BASE_PATH + ident + "/"
+        child = f"{GNOME_SCHEMA}.custom-keybinding:{path}"
+        if install:
+            if path not in paths:
+                paths.append(path)
+            gsettings("set", child, "name", label)
+            gsettings("set", child, "command", f"{exe} {command}")
+            gsettings("set", child, "binding", binding)
+        else:
+            gsettings("reset", child, "name")
+            gsettings("reset", child, "command")
+            gsettings("reset", child, "binding")
+            if path in paths:
+                paths.remove(path)
+    gsettings("set", GNOME_SCHEMA, "custom-keybindings", str(paths))
+    if install:
+        rows = [f"  {b:<18} {label}" for _, label, b, _ in GNOME_HOTKEYS]
+        return "Installed GNOME shortcuts:\n" + "\n".join(rows)
+    return "Removed the llmctl GNOME shortcuts."
+
+
+# --------------------------------------------------------------------------- #
+# Terminal / window launching
+# --------------------------------------------------------------------------- #
+
+TERMINALS = [
+    ("ptyxis", lambda exe, args, title: ["ptyxis", "--new-window", "--", exe, *args]),
+    ("kgx", lambda exe, args, title: ["kgx", "--", exe, *args]),
+    ("gnome-terminal", lambda exe, args, title: ["gnome-terminal", "--", exe, *args]),
+    ("konsole", lambda exe, args, title: ["konsole", "-e", exe, *args]),
+    ("xfce4-terminal", lambda exe, args, title: ["xfce4-terminal", "--execute",
+                                                shlex.join([exe, *args])]),
+    ("alacritty", lambda exe, args, title: ["alacritty", "-e", exe, *args]),
+    ("kitty", lambda exe, args, title: ["kitty", exe, *args]),
+    ("wezterm", lambda exe, args, title: ["wezterm", "start", "--", exe, *args]),
+    ("xterm", lambda exe, args, title: ["xterm", "-title", title, "-e", exe, *args]),
+    ("xdg-terminal-exec", lambda exe, args, title: ["xdg-terminal-exec", "--", exe, *args]),
+]
+
+
+def launch_terminal(args: list[str], title: str) -> str:
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        raise CtlError(f"no graphical session; run `./llmctl {' '.join(args)}` in a terminal")
+    exe = os.path.abspath(__file__)
+    for name, build in TERMINALS:
+        if shutil.which(name):
+            try:
+                subprocess.Popen(build(exe, args, title), cwd=BASE,
+                                 stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+                return f"Opened {title} with {name}."
+            except Exception:
+                continue
+    raise CtlError("no supported terminal emulator found")
+
+
+def open_panel_window() -> str:
+    return launch_terminal(["panel"], "LLM keys")
+
+
+def open_chat_window(model: str) -> str:
+    return launch_terminal(["chat", model], "LLM chat")
+
+
+# --------------------------------------------------------------------------- #
+# Curses panel
+# --------------------------------------------------------------------------- #
+
+PAIR_HEADER = 1
+PAIR_UP = 2
+PAIR_DOWN = 3
+PAIR_SEL = 4
+PAIR_WARN = 5
+
+
+def safe_addstr(win, y: int, x: int, text: str, attr: int = 0) -> None:
+    try:
+        h, w = win.getmaxyx()
+        if y < 0 or y >= h or x >= w:
+            return
+        win.addstr(y, x, text[: max(0, w - x - 1)], attr)
+    except curses.error:
+        pass
+
+
+class Panel:
+    def __init__(self, stdscr):
+        self.s = stdscr
+        self.mode = "normal"          # normal | search | command | input | confirm | output
+        self.pattern = ""
+        self.cmd = ""
+        self.input_label = ""
+        self.input_buf = ""
+        self.pending: Optional[Action] = None
+        self.pending_arg = ""
+        self.msg = ""
+        self.sel = 0
+        self.top = 0
+        self.out_title = ""
+        self.out_lines: list[str] = []
+        self.out_scroll = 0
+        self.done = False
+        self.confirm_buf = ""
+        self._init_colors()
+
+    def _init_colors(self) -> None:
+        if not curses.has_colors():
+            return
+        curses.start_color()
+        try:
+            curses.use_default_colors()
+        except curses.error:
+            pass
+        curses.init_pair(PAIR_HEADER, curses.COLOR_CYAN, -1)
+        curses.init_pair(PAIR_UP, curses.COLOR_GREEN, -1)
+        curses.init_pair(PAIR_DOWN, curses.COLOR_RED, -1)
+        curses.init_pair(PAIR_SEL, curses.COLOR_BLACK, curses.COLOR_CYAN)
+        curses.init_pair(PAIR_WARN, curses.COLOR_YELLOW, -1)
+
+    # -- rows -------------------------------------------------------------
+    def _match(self, action: Action) -> bool:
+        if not self.pattern:
+            return True
+        hay = " ".join([action.title, action.help, action.category,
+                        action.name]).lower()
+        return self.pattern.lower() in hay
+
+    def rows(self) -> list[tuple[str, object]]:
+        rows: list[tuple[str, object]] = []
+        for category in CATEGORY_ORDER:
+            items = [ACTIONS[n] for k, n in SHORTCUTS.items()
+                     if n in ACTIONS and ACTIONS[n].category == category
+                     and self._match(ACTIONS[n])]
+            if items:
+                rows.append(("header", category))
+                rows.extend(("item", a) for a in items)
+        return rows
+
+    def selectable(self) -> list[int]:
+        return [i for i, (kind, _) in enumerate(self.rows()) if kind == "item"]
+
+    def clamp(self) -> None:
+        sel = self.selectable()
+        if not sel:
+            self.sel = 0
+            return
+        if self.sel not in sel:
+            self.sel = sel[0]
+
+    def move(self, delta: int) -> None:
+        sel = self.selectable()
+        if not sel:
+            return
+        try:
+            pos = sel.index(self.sel)
+        except ValueError:
+            pos = 0
+        self.sel = sel[max(0, min(len(sel) - 1, pos + delta))]
+
+    def current(self) -> Optional[Action]:
+        rows = self.rows()
+        if 0 <= self.sel < len(rows) and rows[self.sel][0] == "item":
+            return rows[self.sel][1]  # type: ignore[return-value]
+        return None
+
+    # -- actions ----------------------------------------------------------
+    def run_action(self, action: Action, arg: str = "") -> None:
+        if action.name == "help":
+            self.show_output("Help / keys", a_help(""))
+            return
+        if action.input and not arg:
+            self.mode = "input"
+            self.input_label = action.input
+            self.input_buf = ""
+            self.pending = action
+            return
+        if action.confirm:
+            self.mode = "confirm"
+            self.pending = action
+            self.pending_arg = arg
+            self.confirm_buf = ""
+            return
+        self.execute(action, arg)
+
+    def execute(self, action: Action, arg: str) -> None:
+        self.msg = f"Running: {action.title} ..."
+        self.draw()
+        self.s.refresh()
+        try:
+            if action.name == "chat":
+                # curses owns this terminal; a chat needs its own one.
+                out = open_chat_window(arg.strip() or CHAT_MODEL)
+            else:
+                out = action.fn(arg)
+        except CtlError as exc:
+            out = f"ERROR: {exc}"
+        except Exception as exc:  # keep the panel alive on surprises
+            out = f"ERROR: {type(exc).__name__}: {exc}"
+        get_state(force=True)
+        self.show_output(action.title, out)
+
+    def show_output(self, title: str, text: str) -> None:
+        width = max(20, self.s.getmaxyx()[1] - 2)
+        lines: list[str] = []
+        for raw in (text or "(no output)").splitlines():
+            lines.extend(textwrap.wrap(raw, width=width) or [""])
+        self.out_title = title
+        self.out_lines = lines
+        self.out_scroll = 0
+        self.mode = "output"
+
+    # -- drawing ----------------------------------------------------------
+    def draw(self) -> None:
+        self.s.erase()
+        h, w = self.s.getmaxyx()
+        st = get_state()
+        attr_h = curses.color_pair(PAIR_HEADER) | curses.A_BOLD
+        safe_addstr(self.s, 0, 0, " Inkling Control ", attr_h)
+        state_txt = (f"LLM {'UP' if st.running else 'DOWN'}   "
+                     f"NET {'ON' if st.internet else 'OFF'}   "
+                     f"API {'OK' if st.api else '--'}")
+        colour = (curses.color_pair(PAIR_UP) if st.running
+                  else curses.color_pair(PAIR_DOWN))
+        safe_addstr(self.s, 0, max(0, w - len(state_txt) - 2), state_txt,
+                    colour | curses.A_BOLD)
+
+        if self.mode == "output":
+            self._draw_output(h, w)
+            return
+
+        rows = self.rows()
+        self.clamp()
+        body_top, body_h = 2, max(1, h - 4)
+        sel_pos = rows.index(("item", self.current())) if self.current() else 0
+        if sel_pos < self.top:
+            self.top = sel_pos
+        elif sel_pos >= self.top + body_h:
+            self.top = sel_pos - body_h + 1
+
+        keymap = {v: k for k, v in SHORTCUTS.items()}
+        for offset in range(body_h):
+            idx = self.top + offset
+            if idx >= len(rows):
+                break
+            kind, obj = rows[idx]
+            y = body_top + offset
+            if kind == "header":
+                safe_addstr(self.s, y, 1, f"[{obj}]", attr_h)
+            else:
+                action: Action = obj  # type: ignore[assignment]
+                key = keymap.get(action.name, " ")
+                line = f" {key:^3}  {action.title:<24} {action.help}"
+                attr = curses.A_REVERSE if idx == self.sel else 0
+                safe_addstr(self.s, y, 1, line, attr)
+
+        if not rows:
+            safe_addstr(self.s, body_top, 3, f"no match for /{self.pattern}",
+                        curses.color_pair(PAIR_WARN))
+
+        # status message
+        if self.msg:
+            safe_addstr(self.s, h - 3, 1, self.msg,
+                        curses.color_pair(PAIR_WARN))
+
+        # footer
+        if self.mode == "search":
+            safe_addstr(self.s, h - 2, 0, f"/{self.pattern}",
+                        curses.A_BOLD)
+            hint = "Enter accept   Esc cancel   Ctrl-U clear"
+        elif self.mode == "command":
+            safe_addstr(self.s, h - 2, 0, f":{self.cmd}", curses.A_BOLD)
+            hint = "Enter run command   Esc cancel"
+        elif self.mode == "input":
+            label = f"{self.input_label}: "
+            safe_addstr(self.s, h - 2, 0, label + self.input_buf, curses.A_BOLD)
+            hint = "Enter run   Esc cancel"
+        elif self.mode == "confirm":
+            safe_addstr(self.s, h - 2, 0,
+                        "Type y then Enter to confirm (anything else cancels)",
+                        curses.color_pair(PAIR_WARN) | curses.A_BOLD)
+            hint = ""
+        else:
+            filter_note = f"  filter:/{self.pattern}" if self.pattern else ""
+            safe_addstr(self.s, h - 2, 0,
+                        f" j/k move  Enter run  / search  : command  ? help  q quit"
+                        f"{filter_note}")
+            hint = ""
+        if hint:
+            safe_addstr(self.s, h - 1, 0, " " + hint)
+        else:
+            safe_addstr(self.s, h - 1, 0, " " + (self.msg and "" or ""))
+        self.s.refresh()
+
+    def _draw_output(self, h: int, w: int) -> None:
+        safe_addstr(self.s, 1, 1, self.out_title[: max(0, w - 3)],
+                    curses.color_pair(PAIR_HEADER) | curses.A_BOLD)
+        body_top = 2
+        body_h = max(1, h - 3)
+        max_scroll = max(0, len(self.out_lines) - body_h)
+        self.out_scroll = max(0, min(self.out_scroll, max_scroll))
+        for i in range(body_h):
+            idx = self.out_scroll + i
+            if idx >= len(self.out_lines):
+                break
+            safe_addstr(self.s, body_top + i, 1, self.out_lines[idx])
+        safe_addstr(self.s, h - 1, 0,
+                    f" j/k scroll  PgUp/PgDn  g/G  q close"
+                    f"   [{self.out_scroll + 1}/{max(1, len(self.out_lines))}]")
+        self.s.refresh()
+
+    # -- key handling -----------------------------------------------------
+    def handle(self, key: int) -> None:
+        if self.mode == "output":
+            self._key_output(key)
+            return
+        if self.mode == "search":
+            self._key_search(key)
+            return
+        if self.mode == "command":
+            self._key_command(key)
+            return
+        if self.mode == "input":
+            self._key_input(key)
+            return
+        if self.mode == "confirm":
+            self._key_confirm(key)
+            return
+        self._key_normal(key)
+
+    def _key_output(self, key: int) -> None:
+        h = self.s.getmaxyx()[0]
+        page = max(1, h - 4)
+        if key in (ord("q"), 27):
+            self.mode = "normal"
+            self.msg = ""
+        elif key in (ord("j"), curses.KEY_DOWN):
+            self.out_scroll += 1
+        elif key in (ord("k"), curses.KEY_UP):
+            self.out_scroll -= 1
+        elif key == curses.KEY_NPAGE:
+            self.out_scroll += page
+        elif key == curses.KEY_PPAGE:
+            self.out_scroll -= page
+        elif key == ord("g"):
+            self.out_scroll = 0
+        elif key == ord("G"):
+            self.out_scroll = max(0, len(self.out_lines) - 1)
+
+    def _key_search(self, key: int) -> None:
+        if key in (10, 13, curses.KEY_ENTER):
+            self.mode = "normal"
+            self.msg = (f"/{self.pattern}" if self.pattern else "")
+            self.clamp()
+        elif key == 27:
+            self.pattern = ""
+            self.mode = "normal"
+            self.msg = ""
+            self.sel = 0
+            self.top = 0
+        elif key in (curses.KEY_BACKSPACE, 127, 8):
+            self.pattern = self.pattern[:-1]
+            self.sel = 0
+            self.top = 0
+        elif key == 21:  # Ctrl-U
+            self.pattern = ""
+            self.sel = 0
+            self.top = 0
+        elif key == curses.KEY_RESIZE:
+            pass
+        elif 32 <= key < 127:
+            self.pattern += chr(key)
+            self.sel = 0
+            self.top = 0
+
+    def _key_command(self, key: int) -> None:
+        if key in (10, 13, curses.KEY_ENTER):
+            self.mode = "normal"
+            self.run_command(self.cmd.strip())
+            self.cmd = ""
+        elif key == 27:
+            self.mode = "normal"
+            self.cmd = ""
+        elif key in (curses.KEY_BACKSPACE, 127, 8):
+            self.cmd = self.cmd[:-1]
+        elif 32 <= key < 127:
+            self.cmd += chr(key)
+
+    def run_command(self, line: str) -> None:
+        if not line:
+            return
+        try:
+            parts = shlex.split(line)
+        except ValueError:
+            self.msg = "unbalanced quotes"
+            return
+        head = parts[0].lower()
+        rest = line[len(parts[0]):].strip()
+        if head in ("q", "quit", "exit"):
+            self.done = True
+            return
+        if head == "net":
+            sub = parts[1].lower() if len(parts) > 1 else "status"
+            head = {"on": "net-on", "off": "net-off",
+                    "status": "net-status", "toggle": "net-toggle"}.get(sub, "")
+            rest = ""
+        alias = {"internet": "net-toggle", "llm": "", "log": "logs",
+                 "model": "models", "ls": "models"}
+        head = alias.get(head, head)
+        action = ACTIONS.get(head)
+        if not action:
+            self.msg = f"unknown command: {line}"
+            return
+        self.run_action(action, rest)
+
+    def _key_input(self, key: int) -> None:
+        if key in (10, 13, curses.KEY_ENTER):
+            action, arg = self.pending, self.input_buf
+            self.mode = "normal"
+            self.pending = None
+            if action:
+                self.run_action(action, arg)
+        elif key == 27:
+            self.mode = "normal"
+            self.pending = None
+        elif key in (curses.KEY_BACKSPACE, 127, 8):
+            self.input_buf = self.input_buf[:-1]
+        elif 32 <= key < 127:
+            self.input_buf += chr(key)
+
+    def _key_confirm(self, key: int) -> None:
+        if key in (10, 13, curses.KEY_ENTER):
+            action, arg = self.pending, self.pending_arg
+            yes = self.confirm_buf.strip().lower() == "y"
+            self.mode = "normal"
+            self.pending = None
+            self.confirm_buf = ""
+            if yes and action:
+                self.execute(action, arg)
+            else:
+                self.msg = "cancelled"
+        elif key == 27:
+            self.mode = "normal"
+            self.pending = None
+            self.confirm_buf = ""
+            self.msg = "cancelled"
+        elif key in (curses.KEY_BACKSPACE, 127, 8):
+            self.confirm_buf = self.confirm_buf[:-1]
+        elif 32 <= key < 127:
+            self.confirm_buf += chr(key)
+
+    def _key_normal(self, key: int) -> None:
+        if key in (ord("q"),):
+            self.done = True
+        elif key == 27 and self.pattern:
+            self.pattern = ""
+            self.sel = 0
+            self.top = 0
+            self.msg = ""
+        elif key == ord("/"):
+            self.mode = "search"
+            self.pattern = ""
+            self.sel = 0
+            self.top = 0
+            self.msg = ""
+        elif key == ord(":"):
+            self.mode = "command"
+            self.cmd = ""
+        elif key == ord("?"):
+            self.show_output("Help / keys", a_help(""))
+        elif key in (ord("j"), curses.KEY_DOWN):
+            self.move(1)
+        elif key in (ord("k"), curses.KEY_UP):
+            self.move(-1)
+        elif key == curses.KEY_NPAGE:
+            self.move(10)
+        elif key == curses.KEY_PPAGE:
+            self.move(-10)
+        elif key == ord("g"):
+            sel = self.selectable()
+            self.sel = sel[0] if sel else 0
+        elif key == ord("G"):
+            sel = self.selectable()
+            self.sel = sel[-1] if sel else 0
+        elif key in (10, 13, curses.KEY_ENTER):
+            action = self.current()
+            if action:
+                self.run_action(action)
+        elif key == curses.KEY_RESIZE:
+            pass
+        elif 32 <= key < 127:
+            # Keys from the keymap column run their action directly.
+            name = SHORTCUTS.get(chr(key))
+            if name and name in ACTIONS:
+                self.run_action(ACTIONS[name])
+
+    def loop(self) -> None:
+        self.s.keypad(True)
+        self.s.timeout(1000)
+        while not self.done:
+            try:
+                self.draw()
+                key = self.s.getch()
+                if key != -1:
+                    self.handle(key)
+                else:
+                    get_state(force=True)  # periodic status refresh
+            except KeyboardInterrupt:
+                break
+
+
+def panel() -> int:
+    if not sys.stdout.isatty():
+        print("The panel needs an interactive terminal. Try `./llmctl list`.")
+        return 2
+    try:
+        curses.wrapper(lambda scr: Panel(scr).loop())
+        return 0
+    except curses.error as exc:
+        print(f"curses error: {exc}", file=sys.stderr)
+        return 2
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+
+CLI_ALIASES = {
+    "start": "up", "stop": "down", "serve": "up",
+    "net": "net-status", "internet": "net-toggle",
+    "list": "__list", "help": "__list", "panel-window": "__panel_window",
+}
+
+
+def main(argv: list[str]) -> int:
+    if not argv:
+        return panel() if sys.stdout.isatty() else (print(keymap_text()) or 0)
+
+    cmd = argv[0]
+    rest = argv[1:]
+
+    if cmd in ("panel",):
+        return panel()
+    if cmd in ("panel-window",):
+        try:
+            print(open_panel_window())
+            return 0
+        except CtlError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+    if cmd in ("list", "--list", "help", "-h", "--help"):
+        print(keymap_text())
+        print("\n" + USAGE)
+        return 0
+
+    if cmd == "hotkeys":
+        sub = rest[0] if rest else "install"
+        rest = rest[1:]
+        cmd = {"install": "hotkeys-install", "remove": "hotkeys-remove",
+               "uninstall": "hotkeys-remove"}.get(sub, "")
+        if not cmd:
+            print("usage: llmctl hotkeys install|remove", file=sys.stderr)
+            return 2
+
+    if cmd == "net":
+        sub = rest[0] if rest else "status"
+        rest = rest[1:]
+        cmd = {"on": "net-on", "off": "net-off",
+               "status": "net-status", "toggle": "net-toggle"}.get(sub, "")
+
+    cmd = CLI_ALIASES.get(cmd, cmd)
+    if cmd == "__list":
+        print(keymap_text())
+        return 0
+    if cmd == "__panel_window":
+        print(open_panel_window())
+        return 0
+
+    action = ACTIONS.get(cmd)
+    if not action:
+        print(f"unknown action: {argv[0]}\n", file=sys.stderr)
+        print(keymap_text(), file=sys.stderr)
+        return 2
+
+    no_panel = "--no-panel" in rest
+    args = [a for a in rest if a != "--no-panel"]
+    arg = " ".join(args)
+
+    try:
+        out = action.fn(arg)
+    except CtlError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(out)
+    if action.name == "up" and AUTO_PANEL and not no_panel:
+        try:
+            print(open_panel_window())
+        except CtlError:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,20 @@
+# Copy this file and edit it, then create a named variant:
+#   ./create-model.sh my-assistant modelfiles/assistant.Modelfile
+# Then call it with  "model": "my-assistant:latest"
+
+FROM /models/model.gguf
+
+# Sampling defaults (override per request too).
+PARAMETER temperature 0.6
+PARAMETER top_p 0.9
+PARAMETER top_k 40
+PARAMETER repeat_penalty 1.1
+PARAMETER num_ctx 4096
+
+# Keep this modest: the model is ~10 GB and the container has an 11 GB limit.
+PARAMETER num_predict 1024
+
+SYSTEM """
+You are a concise, accurate assistant. Think before answering, but keep the
+final answer short unless the user asks for detail. If you are unsure, say so.
+"""

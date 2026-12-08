@@ -1,0 +1,21 @@
+{
+  "model": "security",
+  "when": "2026-12-03T02-31-42",
+  "passed": 1,
+  "scored": 1,
+  "results": [
+    {
+      "id": "math",
+      "category": "reasoning",
+      "prompt": "17 * 23 = ? Think briefly, then put the result on the last line as: ANSWER: <number>",
+      "answer": "The user asks a math question: 17 * 23 = ? They want brief thinking and final line format \"ANSWER: <number>\". Need compute accurately. 17*23 = 17*20 + 17*3 = 340 + 51 = 391. Need ensure final answer last line exactly. We can include minimal reasoning then final line. No security scope issue. Need not overthink. Final should have maybe one sentence and last line. Ensure last line is ANSWER: 391.17 × 23 = 340 + 51 = 391.\nANSWER: 391",
+      "thinking": "",
+      "pass": true,
+      "truncated": false,
+      "done_reason": "stop",
+      "tokens": 130,
+      "seconds": 38.72,
+      "tok_per_s": 3.36
+    }
+  ]
+}

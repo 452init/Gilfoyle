@@ -1,0 +1,23 @@
+Append-only, one JSON object per line:
+{
+  "seq": 4821,,
+  "session": "abc123",
+  "model": "gilfoyle:latest",
+  "prompt": "user question",
+  "answer": "original answer",
+  "evidence_ids": ["S1", "S2"],
+  "verdict": "missing_citation",
+  "correction": "corrected answer",
+  "reason": "cited S9 which was never retrieved",
+  "confidence": 0.78
+}
+Add tags so corrections are usable later:
+!wrong_fact
+!missing_citation
+!scope
+!too_verbose
+Rules:
+- Log the original answer before applying the correction.
+- Always record the reason. “Wrong” alone is not useful training data.
+- Never edit old lines; append new events.
+- Rotate monthly if the file grows.

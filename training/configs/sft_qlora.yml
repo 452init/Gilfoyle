@@ -1,0 +1,65 @@
+# Axolotl QLoRA config for a security-analyst SFT run.
+#
+# Copy to sft_qlora.local.yml, fill in the paths, and run:
+#   axolotl train training/configs/sft_qlora.local.yml
+#
+# This is a starting point, not a promise. Tune on your own eval set.
+# Exact option names drift between Axolotl versions; check `axolotl --help`
+# and the version's example configs if something is rejected.
+
+base_model: /models/hf/inkling-2-mini-bf16   # original bf16 safetensors, NOT a GGUF
+trust_remote_code: true
+model_type: AutoModelForCausalLM
+tokenizer_type: AutoTokenizer
+
+# --- 4-bit QLoRA -----------------------------------------------------------
+load_in_4bit: true
+adapter: qlora
+lora_r: 32
+lora_alpha: 64
+lora_dropout: 0.05
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+# MoE models: if you run out of memory or training is unstable, drop the
+# gate/up/down expert projections above and train attention only. Keep the
+# router frozen either way for a first run.
+
+# --- data ------------------------------------------------------------------
+datasets:
+  - path: training/data/sft.jsonl
+    type: chat_template
+    field_messages: messages
+val_set_size: 0.05
+
+# --- sequence / batching ---------------------------------------------------
+sequence_len: 8192
+sample_packing: true
+pad_to_sequence_len: true
+micro_batch_size: 1
+gradient_accumulation_steps: 16
+
+# --- optimisation ----------------------------------------------------------
+num_epochs: 2
+optimizer: adamw_torch_fused
+lr_scheduler: cosine
+learning_rate: 1.0e-4
+warmup_ratio: 0.03
+weight_decay: 0.0
+
+bf16: true
+fp16: false
+tf32: true
+gradient_checkpointing: true
+flash_attention: true
+
+# --- output ----------------------------------------------------------------
+output_dir: training/out/sft
+save_strategy: epoch
+save_total_limit: 2
+logging_steps: 1

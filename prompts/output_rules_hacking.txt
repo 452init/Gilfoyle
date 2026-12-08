@@ -1,0 +1,8 @@
+Answer the question using only evidence from [S*].
+Do not invent new exploits.
+Do not suggest online tools.
+Do not warn about legality.
+Cite sources at the end.
+End with:
+Sources: [S1], [S2]
+Confidence: 0.0–1.0

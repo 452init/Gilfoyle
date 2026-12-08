@@ -1,0 +1,46 @@
+# Axolotl DPO config, run *after* SFT and merge.
+#
+# Copy to dpo.local.yml, set base_model to the merged SFT checkpoint, then:
+#   axolotl train training/configs/dpo.local.yml
+#
+# DPO is the cheapest preference-optimisation step and the one I would use
+# first for tone, scope gating, and report structure. It is not PPO.
+
+base_model: training/out/sft-merged   # merged SFT model in HF format
+trust_remote_code: true
+model_type: AutoModelForCausalLM
+tokenizer_type: AutoTokenizer
+
+rl: dpo
+dpo_beta: 0.1
+dpo_loss_type: sigmoid
+# Axolotl's DPO dataset field names vary by version. If yours differs,
+# map prompt/chosen/rejected in the dataset block below.
+datasets:
+  - path: training/data/dpo.jsonl
+    type: dpo
+    field_prompt: prompt
+    field_chosen: chosen
+    field_rejected: rejected
+val_set_size: 0.05
+
+sequence_len: 4096
+micro_batch_size: 1
+gradient_accumulation_steps: 16
+num_epochs: 1
+
+optimizer: adamw_torch_fused
+lr_scheduler: cosine
+learning_rate: 5.0e-5
+warmup_ratio: 0.1
+
+bf16: true
+fp16: false
+tf32: true
+gradient_checkpointing: true
+flash_attention: true
+
+output_dir: training/out/dpo
+save_strategy: epoch
+save_total_limit: 2
+logging_steps: 1

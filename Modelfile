@@ -1,0 +1,8 @@
+# Absolute path inside the sandbox container.
+FROM /models/model.gguf
+
+# Keep the footprint small on this 14 GB machine.
+PARAMETER num_ctx 4096
+PARAMETER temperature 0.7
+
+# The chat template and EOS token are read from the GGUF metadata itself.

@@ -1,0 +1,20 @@
+# Large / external
+Atomic-Chat/
+gguf-docs/
+bin/
+models/
+
+# Docker runtime dirs
+docker-data/
+docker-data-nr/
+docker-exec/
+docker-exec-nr/
+
+# Logs and runtime state
+*.log
+*.pid
+
+# Python/cache
+__pycache__/
+*.pyc
+.cache/

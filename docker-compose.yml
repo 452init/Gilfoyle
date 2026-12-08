@@ -1,0 +1,87 @@
+# Phase 2: hardened serving container (local API + read-only model)
+# Usage: docker compose up -d   (with DOCKER_HOST set if using a custom socket)
+services:
+  ollama:
+    image: ollama/ollama:latest
+    container_name: inkling-sandbox
+    user: "1000:1000"
+
+    # Nothing on the container filesystem is writable except the mounts below.
+    read_only: true
+    init: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=512m
+
+    environment:
+      HOME: /tmp
+      # Ollama copies the GGUF into its own store, so that store gets a
+      # dedicated writable volume; the source GGUF stays read-only.
+      OLLAMA_MODELS: /store
+      OLLAMA_HOST: 0.0.0.0:11434
+      OLLAMA_NO_CLOUD: "1"
+      OLLAMA_KV_CACHE_TYPE: q4_0
+      OLLAMA_CONTEXT_LENGTH: "4096"
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+
+    volumes:
+      # The quantized GGUF produced in Phase 1.
+      - ./models/Inkling-2-Mini-Uncensored-AD-IQ2_M-local.gguf:/models/model.gguf:ro
+      # Model definition + startup script (both read-only).
+      - ./Modelfile:/Modelfile:ro
+      # Read-only library of Modelfiles for creating variants at runtime.
+      - ./modelfiles:/modelfiles:ro
+      - ./ollama-entrypoint.sh:/entrypoint.sh:ro
+      # Writable model store, isolated from the host filesystem.
+      - ollama_store:/store
+
+    entrypoint: ["/bin/sh", "/entrypoint.sh"]
+
+    # No outbound internet: the compose network is internal.
+    # (Docker refuses to publish ports on internal networks, so the loopback
+    # listener lives in the "proxy" sidecar below.)
+    networks:
+      - ollama_net
+
+    # Extra hardening.
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 11g
+    cpus: 4
+    restart: unless-stopped
+
+  # Loopback-only TCP relay. It sits on the internal network to reach Ollama,
+  # and on a separate bridge only so Docker can publish 127.0.0.1:1337.
+  # It runs no shell, has no writable filesystem, and speaks exactly one
+  # fixed destination (ollama:11434).
+  proxy:
+    image: alpine/socat:latest
+    container_name: inkling-proxy
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 64m
+    command: TCP-LISTEN:1337,fork,reuseaddr TCP:ollama:11434
+    ports:
+      - "127.0.0.1:1337:1337"
+    networks:
+      - ollama_net
+      - edge_net
+    restart: unless-stopped
+
+networks:
+  ollama_net:
+    driver: bridge
+    internal: true
+  edge_net:
+    driver: bridge
+
+volumes:
+  ollama_store:
