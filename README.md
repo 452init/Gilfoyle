@@ -1,13 +1,15 @@
-# Inkling-2-Mini-Uncensored — local quantization + hardened serving
+# Gilfoyle (llm-setup) — local quantization + hardened serving
 
-Model: `AtomicChat/Inkling-2-Mini-Uncensored` (26.1B MoE, Apache-2.0, abliterated).
-Quantized here from the official **Q8_0** GGUF to **IQ2_M** following
+Local setup for running `AtomicChat/Inkling-2-Mini-Uncensored` (26.1B MoE, Apache-2.0, abliterated) on this machine.
+The model is quantized from the official **Q8_0** GGUF to **IQ2_M** following
 `gguf-docs/commands.md`, then served by Ollama inside a locked-down container.
+
+- Repo: `git@github.com:452init/Gilfoyle.git`
+- Local path (this checkout): `~/MyWorkEnv/Gilfoyle`
 
 ## Layout
 ```
-Atomic-Chat/     clone of git@github.com:AtomicBot-ai/Atomic-Chat.git
-gguf-docs/       quantization specs (commands.md, k-quants.md, i-quants.md, ...)
+gguf-docs/       quantization specs (commands.md, k-quants.md, i-quants.md, ...) when present
 models/
   Inkling-2-Mini-Uncensored-Q8_0.gguf             27.8 GB source (sha256 verified)
   imatrix.gguf                                    87 MB importance matrix
@@ -28,7 +30,7 @@ imatrix that IQ-quants require):
 
 ```bash
 docker run --rm --network none \
-  -v ~/MyWorkEnv/llm-setup/models:/models -w /app \
+  -v ~/MyWorkEnv/Gilfoyle/models:/models -w /app \
   ghcr.io/ggml-org/llama.cpp:full \
   --quantize --allow-requantize --imatrix /models/imatrix.gguf \
   /models/Inkling-2-Mini-Uncensored-Q8_0.gguf \
@@ -49,12 +51,14 @@ Notes:
 ## Phase 2 — serve sandboxed
 ```bash
 # one-time: give the non-root container a writable model store
-sudo docker volume create llm-setup_ollama_store
-sudo docker run --rm -v llm-setup_ollama_store:/store busybox chown -R 1000:1000 /store
+sudo docker volume create gilfoyle_ollama_store
+sudo docker run --rm -v gilfoyle_ollama_store:/store busybox chown -R 1000:1000 /store
 
-cd ~/MyWorkEnv/llm-setup
+cd ~/MyWorkEnv/Gilfoyle
 sudo docker compose up -d
 ```
+
+> Note: Docker Compose project/volume names are derived from the directory name. The commands above match this checkout (`Gilfoyle`). If you still run from an older `llm-setup` checkout, the existing `llm-setup_*` volume/network names will still work for that copy.
 
 ### Why there is a `proxy` service
 Docker refuses to publish ports for a network marked `internal: true`.
